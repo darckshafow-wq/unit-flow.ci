@@ -1,0 +1,15 @@
+USE saas_transfert;
+
+CREATE TABLE IF NOT EXISTS boss_offer_settings (
+    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    boss_id INT UNSIGNED NOT NULL,
+    offer_id INT UNSIGNED NOT NULL,
+    price INT UNSIGNED NOT NULL,
+    cost INT UNSIGNED NOT NULL,
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
+    sort_order INT NOT NULL DEFAULT 0,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY unique_boss_offer (boss_id, offer_id),
+    FOREIGN KEY (boss_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (offer_id) REFERENCES offers(id) ON DELETE CASCADE
+) ENGINE=InnoDB;

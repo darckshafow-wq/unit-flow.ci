@@ -1,0 +1,64 @@
+# UnitFlow CI — TODO Automatisations, Fonctionnalités & Architecture Abonnements
+
+## 1. Priorités initiales (en cours / à approfondir)
+- [~] Répartition dynamique des plafonds en fonction du nombre de Partenaires et de Clients associés (aperçu + calcul de répartition existant dans `BossController::ceilings()` / `boss.js`, à automatiser avec rééquilibrage planifié + alerte « plafonds sous-couverts » quand `solde_agence < somme_plafonds_restants`)
+- [~] Système de promotions et commissions :
+  - [ ] Ajouter règles promotionnelles avancées (codes promo campagnes, bonus sur objectifs mensuels, paliers de commission progressifs, remises temporaires par opérateur)
+  - [ ] Comptabiliser le paiement des commissions Partenaire dans un journal financier dédié (`account_movements` ou `cash_ledger`) lors du passage à `paid`
+
+---
+
+## 2. Automatisations & Tâches de fond (Cron / Workers / Webhooks)
+- [ ] **Webhook Mobile Money asynchrone (`gateway/api/receive-order.php`)** :
+  - [ ] Vérification de signature HMAC + liste blanche IP du PSP (Wave, Orange Money, MTN MoMo, Moov Money)
+  - [ ] Table `webhook_events` avec clé unique d’événement pour garantir 0 double traitement / 0 double renouvellement
+- [ ] **Worker / Cron de réconciliation des transactions bloquées (toutes les 2-5 min)** :
+  - [ ] Interroger le PSP / opérateur pour les transactions restées en `pending` ou `refund_pending` > X min
+  - [ ] Auto-rembourser ou notifier le Client si une transaction en `awaiting_agency` (Éventualité B) dépasse le délai limite (ex. 15 min) sans choix d’agence
+- [ ] **Automatisations Notifications (SMS / WhatsApp / E-mail — `NotificationService.php`)** :
+  - [ ] Remplacer le `demoOtp` d’inscription/connexion par un envoi SMS & WhatsApp réel
+  - [ ] Rappels automatiques avant expiration d’abonnement (J-7, J-3, J-1) et notification de renouvellement échoué (`Past Due`)
+  - [ ] Alerte automatique Boss en cas de rupture de stock / solde critique et rapport journalier de clôture de caisse Partenaire
+- [ ] **Automatisation Clôture de Caisse & Réconciliation Comptable** :
+  - [ ] Option lors de la validation de caisse (`BossController::cash()`) pour distinguer clairement : *Float/Crédit Opérateur (`boss_accounts`)* vs *Caisse encaissée / Marge*
+  - [ ] Réinitialisation / archivage vérifié des compteurs `used_today` / `used_month` par fuseau `Africa/Abidjan` (via cron ou garde-fou horaire)
+
+---
+
+## 3. Refonte complète du Module Plans d’Abonnement & Plan Free
+### A. Architecture Base de Données recommandée
+- [ ] `plans` (formules, prix par cycle, statut actif/archivé, `billing_cycle = lifetime` pour Free)
+- [ ] `plan_features` (paires `feature_key` + limites numériques dynamiques, zéro `if ($plan === 'pro')` en dur)
+- [ ] `subscriptions` (`starts_at`, `ends_at`, `billing_period`, `next_renewal_at`, `status`, `auto_renew`, `scheduled_plan_id` pour downgrade différé)
+- [ ] `subscription_history` (journal complet des créations, renouvellements, upgrades, downgrades, résiliations)
+- [ ] `payments`, `invoices` (factures PDF/HTML automatiques), `payment_attempts`
+- [ ] `webhook_events` (idempotence des callbacks de paiement) & `usage_records` (suivi mensuel conso)
+
+### B. Statuts d’abonnement & Cycle de vie
+- [ ] Gérer les 7 statuts officiels : `Pending` | `Active` | `Trial` | `Past Due` | `Suspended` | `Cancelled` | `Expired`
+- [ ] **Règle d’activation stricte** : ne jamais passer un abonnement payant à `Active` au clic sur « Payer » — créer d’abord en `Pending`, appeler le PSP, et activer uniquement après confirmation fiable (webhook signé ou polling PSP validé)
+
+### C. Plan Free permanent (comptes nouveaux & retour après résiliation)
+- [ ] Attribuer automatiquement un véritable **Plan Free permanent** (`price = 0`, `billing_cycle = lifetime`, `auto_renew = false`, `status = active`) à tout nouveau Boss vérifié si aucun abonnement n’existe (et ne jamais dépendre d’un webhook de paiement)
+- [ ] Garantir l’unicité du plan Free par compte (anti-abus suppression/recréation via empreinte téléphone/e-mail)
+- [ ] Au terme d’un abonnement payant résilié (`Cancelled` -> fin de période), basculer automatiquement sur le Plan Free plutôt que de bloquer totalement en erreur
+
+### D. Renouvellement automatique, Upgrade, Downgrade & Résiliation
+- [ ] **Renouvellement automatique (Cron J-0)** : vérifier échéance -> créer `payment_attempt` -> attendre confirmation PSP -> prolonger une seule fois (clé d’idempotence webhook) ou passer en `Past Due` + relances + période de grâce avant `Suspended`
+- [ ] **Upgrade** : vérifier écarts de fonctionnalités, calculer le prorata réel sur le prix payé de la période en cours (mensuel/trimestriel/annuel — corriger l’usage actuel de `price_monthly` seul), appliquer immédiatement
+- [ ] **Downgrade (ex. Pro → Starter ou Free)** : vérifier les dépassements de limites actuels, planifier l’application à la fin de période payée (`scheduled_plan_id`), **ne jamais supprimer les données existantes** (conserver en lecture seule, bloquer uniquement les nouveaux ajouts au-dessus du quota)
+- [ ] **Résiliation** : enregistrer l’annulation, désactiver `auto_renew`, conserver l’accès jusqu’à `ends_at`, respecter la politique de rétention, envoyer confirmation
+- [ ] **Modification d’un plan par SuperAdmin** : versionner/figer les limites des abonnements déjà souscrits (`subscription_snapshots` ou `plan_version_id`) pour ne pas altérer accidentellement les contrats en cours
+- [ ] **Avancé** : codes promo abonnement, essais gratuits configurables, devises, remboursements abonnement
+
+### E. Batterie de tests obligatoires Abonnements (22 scénarios)
+- [ ] Abonnements payants (1-12) : double paiement -> 1 seul actif ; paiement échoué -> 0 activation ; double webhook -> 0 double prolongation ; annulation -> 0 prélèvement ; échec renouvellement -> `Past Due` ; upgrade/downgrade -> bonnes limites ; expiration -> restrictions ; modif admin -> contrats existants préservés ; multi-sessions -> limites strictes ; crash serveur pendant paiement -> état cohérent ; contournement API -> bloqué serveur ; réabonnement après résiliation -> 0 chevauchement
+- [ ] Plan Free (1-10) : création compte -> attribution auto Free ; rafraîchissement / reconnexion -> reste Free ; double inscription simultanée -> 1 seul Free ; Free -> Pro -> activation après paiement ; paiement Pro échoué -> reste Free ; résiliation Pro -> retour Free à date prévue ; dépassement quota Free -> blocage propre sans suppression ; suppression/recréation -> anti-abus ; modif admin du Free -> cohérence existants
+
+---
+
+## 4. Sécurité, Fiabilité & Mise en Production
+- [ ] Ajouter `idempotency_key VARCHAR(64) UNIQUE` en BDD sur `transactions` et `account_movements`
+- [ ] Ajouter Rate-Limiting / verrouillage temporaire sur `/auth/login.php`, `/client/login.php`, `/client/register.php`, `/client/mot-de-passe-oublie.php` et vérifications OTP
+- [ ] Nettoyer les fichiers squelettes vides (`0 octet`) non utilisés ou implémenter ceux prévus (`NotificationService.php`, `ReportService.php`, `receive-order.php`)
+- [ ] Exécuter les migrations SQL (`schema.sql`, `007`, `008`, `009`) sur MySQL staging et lancer des tests de concurrence réels sous InnoDB (`FOR UPDATE` sous 100+ requêtes parallèles)
